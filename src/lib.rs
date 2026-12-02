@@ -11,8 +11,31 @@
 //! Long-running methods release the GIL during execution, but the
 //! `Emulator` remains exclusively borrowed until the call returns.
 //! User-supplied JNI handlers may call back into Python while holding this
-//! borrow; they must not invoke other `Emulator` methods on the same
-//! instance from inside the handler.
+//! borrow.
+//!
+//! # Re-entry from JNI handlers
+//!
+//! Inside a JNI handler callback (same thread, same instance) the binding
+//! reuses the `&mut Emulator` that core handed in, so `emu.string(handle)`,
+//! `emu.new_string(value)`, `emu.maps()`, `emu.read_bytes()` etc. work instead
+//! of failing with "Emulator is busy".
+//!
+//! Guest execution is the one thing still blocked: `call_function`,
+//! `call_static_jni_method`, `call_jni_method`, `load_library`,
+//! `run_constructors` keep failing with "already executing", because
+//! re-entering the interpreter in the middle of a translated block is not
+//! supported. Read-only methods that release the GIL internally
+//! (`find_symbol`, `coverage`, `search`, `crypto_constants`) also keep failing,
+//! since they take the same exclusive path as guest execution.
+//!
+//! Mutating calls from inside a handler run against a live guest execution.
+//! Prefer reads there: `write_code`, `free`/`release`, `rewind`,
+//! `reset_heap`, `set_trace` and breakpoint/watchpoint edits can invalidate
+//! state the executing block depends on.
+//!
+//! Re-entry is recognised per instance: a handler may also touch a *different*
+//! `Emulator`, which goes through the normal busy flag. That nests interpreter
+//! state and should be avoided even when the other instance happens to be idle.
 //!
 //! # Cancellation
 //!
@@ -32,7 +55,7 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::panic::{self, AssertUnwindSafe};
@@ -187,32 +210,83 @@ unsafe impl Sync for PyEmulator {}
 
 /// CHANGED: RAII 独占 guard。构造时通过 `compare_exchange` 原子占用 `busy`，
 /// Drop 时释放。这消除了 `emu()`/`emu_mut()` 的 check-then-act 竞态窗口。
+///
+/// CHANGED: 当 `override_ptr` 为 `Some` 时表示这是 JNI 回调窗口内的重入访问，
+/// 直接复用 core 已经递过来的 `&mut Emulator`，既不占用也不释放 `busy`。
 struct EmuGuard<'a> {
     owner: &'a PyEmulator,
+    override_ptr: Option<usize>,
     _not_send: PhantomData<*mut ()>,
 }
 
 impl<'a> Drop for EmuGuard<'a> {
     fn drop(&mut self) {
-        self.owner.busy.store(false, Ordering::Release);
+        if self.override_ptr.is_none() {
+            self.owner.busy.store(false, Ordering::Release);
+        }
     }
 }
 
 impl<'a> Deref for EmuGuard<'a> {
     type Target = Emulator;
     fn deref(&self) -> &Emulator {
-        unsafe { &*self.owner.emu.get() }
+        match self.override_ptr {
+            Some(ptr) => unsafe { &*(ptr as *const Emulator) },
+            None => unsafe { &*self.owner.emu.get() },
+        }
     }
 }
 
 impl<'a> DerefMut for EmuGuard<'a> {
     fn deref_mut(&mut self) -> &mut Emulator {
-        unsafe { &mut *self.owner.emu.get() }
+        match self.override_ptr {
+            Some(ptr) => unsafe { &mut *(ptr as *mut Emulator) },
+            None => unsafe { &mut *self.owner.emu.get() },
+        }
+    }
+}
+
+thread_local! {
+    /// 当前线程正处在某个 `PyEmulator` 的 JNI 回调窗口内时，存放 core 递进来的
+    /// `&mut Emulator` 地址。`try_lock_emu` 命中它即走重入路径。
+    static CALLBACK_EMU: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// CHANGED: 回调窗口作用域。进入时把 `&mut Emulator` 地址写进 thread-local，
+/// 退出时恢复上一个值（支持嵌套回调）。
+struct CallbackEmuScope(Option<usize>);
+
+impl CallbackEmuScope {
+    fn enter(emu: &mut Emulator) -> Self {
+        Self::enter_ptr(emu as *mut Emulator as usize)
+    }
+
+    fn enter_ptr(ptr: usize) -> Self {
+        let prev = CALLBACK_EMU.with(|slot| slot.replace(Some(ptr)));
+        CallbackEmuScope(prev)
+    }
+}
+
+impl Drop for CallbackEmuScope {
+    fn drop(&mut self) {
+        CALLBACK_EMU.with(|slot| slot.set(self.0));
     }
 }
 
 impl PyEmulator {
     fn try_lock_emu(&self) -> Result<EmuGuard<'_>, &'static str> {
+        // CHANGED: 同线程回调重入 —— core 已经借出了 `&mut Emulator`，这里直接复用，
+        // 不再抢 busy（否则必然撞上外层 call_function/call_static_jni_method 的占用）。
+        let self_ptr = self.ptr_usize();
+        if let Some(callback_ptr) = CALLBACK_EMU.with(|slot| slot.get()) {
+            if callback_ptr == self_ptr {
+                return Ok(EmuGuard {
+                    owner: self,
+                    override_ptr: Some(callback_ptr),
+                    _not_send: PhantomData,
+                });
+            }
+        }
         if self
             .busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -222,6 +296,7 @@ impl PyEmulator {
         }
         Ok(EmuGuard {
             owner: self,
+            override_ptr: None,
             _not_send: PhantomData,
         })
     }
@@ -251,7 +326,7 @@ impl PyEmulator {
             .is_err()
         {
             return Err(PyRuntimeError::new_err(
-                "Emulator is already executing in another thread; concurrent access is not allowed",
+                "Emulator is already executing (in another thread, or re-entrantly from a JNI handler); concurrent access is not allowed",
             ));
         }
         Ok(DetachGuard {
@@ -612,7 +687,11 @@ impl PyEmulator {
     /// 写入后会失效该范围的翻译缓存，所以对已经执行过的函数打补丁也会生效。
     /// 副作用是私有化后的页会保留写权限（相当于 guest 自己做过一次
     /// `mprotect`），改完的代码页之后可被 guest 自行修改。
-    /// 不能在 guest 调用执行期间使用（会报 "already executing"）。
+    /// 不能在 guest 调用执行期间从别的线程使用（会报 busy）。
+    ///
+    /// 在 JNI handler 回调内调用会生效（走同线程重入），但此时 guest 正处于
+    /// 某个翻译块中间：如果补丁覆盖到该块本身，缓存失效与执行中的块可能冲突。
+    /// 建议只在回调里读、在回调外打补丁。
     fn write_code(&self, address: u64, bytes: Vec<u8>) -> PyResult<()> {
         wrap_result!(self.emu_mut()?.write_code(address, &bytes))
     }
@@ -1167,7 +1246,8 @@ fn jni_value_to_py(py: Python<'_>, value: JniValue) -> PyResult<Bound<'_, PyAny>
 }
 
 impl JniHandler for PythonJniHandler {
-    fn import(&mut self, _emu: &mut Emulator, call: &ImportCall<'_>) -> Option<u64> {
+    fn import(&mut self, emu: &mut Emulator, call: &ImportCall<'_>) -> Option<u64> {
+        let _callback_scope = CallbackEmuScope::enter(emu);
         Python::attach(|py| {
             let handler = self.handler.bind(py);
             let py_emu = self.py_emu.bind(py);
@@ -1200,7 +1280,8 @@ impl JniHandler for PythonJniHandler {
         })
     }
 
-    fn stopped(&mut self, _emu: &mut Emulator, stop: &Stop) -> Resume {
+    fn stopped(&mut self, emu: &mut Emulator, stop: &Stop) -> Resume {
+        let _callback_scope = CallbackEmuScope::enter(emu);
         Python::attach(|py| {
             let handler = self.handler.bind(py);
             let py_emu = self.py_emu.bind(py);
@@ -1271,7 +1352,8 @@ impl JniHandler for PythonJniHandler {
         })
     }
 
-    fn is_assignable(&mut self, _emu: &mut Emulator, from: &str, to: &str) -> Option<bool> {
+    fn is_assignable(&mut self, emu: &mut Emulator, from: &str, to: &str) -> Option<bool> {
+        let _callback_scope = CallbackEmuScope::enter(emu);
         Python::attach(|py| {
             let handler = self.handler.bind(py);
             let py_emu = self.py_emu.bind(py);
@@ -1285,8 +1367,9 @@ impl JniHandler for PythonJniHandler {
         })
     }
 
-    fn member(&mut self, _emu: &mut Emulator, call: &JniCall<'_>) -> Option<JniValue> {
+    fn member(&mut self, emu: &mut Emulator, call: &JniCall<'_>) -> Option<JniValue> {
         let type_code = call.type_code;
+        let _callback_scope = CallbackEmuScope::enter(emu);
         Python::attach(|py| {
             let handler = self.handler.bind(py);
             let py_emu = self.py_emu.bind(py);
@@ -2129,6 +2212,20 @@ mod tests {
         assert!(parse_primitive_type_inner("Long").is_ok());
         assert!(parse_primitive_type_inner("Float").is_ok());
         assert!(parse_primitive_type_inner("Double").is_ok());
+    }
+
+    #[test]
+    fn callback_scope_nesting_restores_previous() {
+        assert_eq!(CALLBACK_EMU.with(|slot| slot.get()), None);
+        let outer = CallbackEmuScope::enter_ptr(0x1000);
+        assert_eq!(CALLBACK_EMU.with(|slot| slot.get()), Some(0x1000));
+        {
+            let inner = CallbackEmuScope::enter_ptr(0x2000);
+            assert_eq!(CALLBACK_EMU.with(|slot| slot.get()), Some(0x2000));
+        }
+        assert_eq!(CALLBACK_EMU.with(|slot| slot.get()), Some(0x1000));
+        drop(outer);
+        assert_eq!(CALLBACK_EMU.with(|slot| slot.get()), None);
     }
 
     #[test]

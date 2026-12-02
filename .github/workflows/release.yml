@@ -7,6 +7,11 @@ on:
         description: "Release version (e.g. 0.8.1)"
         required: true
         type: string
+      core_tag:
+        description: "unidroid-core tag to pin (e.g. v0.8.7). Use the current pin when only the bindings change."
+        required: false
+        default: "v0.8.7"
+        type: string
 
 permissions:
   contents: write
@@ -16,8 +21,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.set-version.outputs.version }}
+      core_tag: ${{ steps.set-version.outputs.core_tag }}
     env:
       VERSION: ${{ inputs.version }}
+      CORE_TAG: ${{ inputs.core_tag }}
     steps:
       - uses: actions/checkout@v4
       - name: Patch Cargo.toml version
@@ -26,20 +33,23 @@ jobs:
           python3 -c "
           import re, sys
           version = sys.argv[1].lstrip('v')
+          core_tag = 'v' + sys.argv[2].lstrip('v')
           with open('Cargo.toml', 'r') as f:
               content = f.read()
           content = re.sub(r'^version = \".*?\"', 'version = \"' + version + '\"', content, flags=re.MULTILINE)
-          content = re.sub(r'tag = \"v.*?\"', 'tag = \"v' + version + '\"', content)
+          content = re.sub(r'tag = \"v.*?\"', 'tag = \"' + core_tag + '\"', content)
           with open('Cargo.toml', 'w') as f:
               f.write(content)
-          print('Patched version and tag to ' + version)
-          " "${VERSION}"
+          print('Patched package version to ' + version + ', core tag to ' + core_tag)
+          " "${VERSION}" "${CORE_TAG:-v0.8.7}"
       - name: Commit, tag, and push
         id: set-version
         shell: bash
         run: |
           version="${VERSION#v}"
+          core_tag="v$(printf '%s' "${CORE_TAG:-v0.8.7}" | sed 's/^v//')"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "core_tag=${core_tag}" >> "$GITHUB_OUTPUT"
           tag="v${version}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -99,6 +109,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ inputs.version }}
+      CORE_TAG: ${{ needs.bump.outputs.core_tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -111,14 +122,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: toneharbor/unidroid
-          ref: v${{ needs.bump.outputs.version }}
+          ref: ${{ needs.bump.outputs.core_tag }}
           path: _unidroid_core
           clean: false
       - name: Create source archive
         working-directory: _unidroid_core
         run: |
-          version="${VERSION#v}"
-          git archive --format=tar.gz --prefix="unidroid-v${version}/" -o "${{ github.workspace }}/dist/unidroid-v${version}-source.tar.gz" HEAD
+          core_version="${CORE_TAG#v}"
+          git archive --format=tar.gz --prefix="unidroid-v${core_version}/" -o "${{ github.workspace }}/dist/unidroid-v${core_version}-source.tar.gz" HEAD
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
