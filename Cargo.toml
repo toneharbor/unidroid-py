@@ -1,6 +1,6 @@
 [package]
 name = "unidroid-py"
-version = "0.8.7+1"
+version = "0.8.7+2"
 edition = "2021"
 
 [lib]

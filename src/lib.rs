@@ -52,6 +52,7 @@
 //! * `Emulator(cancel_token=token)` plus `token.cancel()` from another thread.
 //!   The flag is sticky: every later call fails until `token.reset()`.
 
+use pyo3::create_exception;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -62,10 +63,10 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use unidroid_core::{
-    Allocation, Checkpoint, Crash, Emulator, Field, Handle, HeapObject, ImportCall, JniCall,
-    JniHandler, JniValue, Mapping, Module, ModuleInfo, PrimitiveType, Referrer,
-    ReflectedMemberKind, Resume, Snapshot as CoreSnapshot, Stop, StopReason, Target, Trace,
-    Tracepoint, Watch, WatchAction,
+    Allocation, Change, Checkpoint, Crash, Diff, Emulator, Event, Field, Handle, HeapObject,
+    ImportCall, JniCall, JniHandler, JniValue, LibraryInfo, Mapping, Module, ModuleInfo, Policy,
+    PrimitiveType, Probe, Referrer, ReflectedMemberKind, Resume, Snapshot as CoreSnapshot, Stop,
+    StopReason, Target, Trace, Tracepoint, Watch, WatchAction,
 };
 
 macro_rules! wrap_result {
@@ -107,16 +108,85 @@ fn py_to_jni_value(type_code: u8, obj: &Bound<'_, PyAny>) -> PyResult<JniValue> 
     })
 }
 
-fn to_py_err(error: Box<dyn std::error::Error>) -> PyErr {
-    PyRuntimeError::new_err(err_to_string(error))
+create_exception!(_unidroid, CrashError, PyRuntimeError);
+
+/// 绑定层统一错误：普通错误保留字符串，崩溃结构体保留全部机器可读字段。
+///
+/// `CrashInfo` 装箱是为了把 `Result<_, CoreError>` 的 `Err` 变体压小，
+/// 避免 `clippy::result_large_err` 在每个 `py.detach` 闭包上报警。
+enum CoreError {
+    Message(String),
+    Crash(Box<CrashInfo>),
 }
 
-fn err_to_string(error: Box<dyn std::error::Error>) -> String {
-    if let Some(crash) = error.downcast_ref::<Crash>() {
-        format!("{}\n\n{}", crash.message, crash.report())
-    } else {
-        error.to_string()
+struct CrashInfo {
+    message: String,
+    thread: u32,
+    registers: Vec<(&'static str, u64)>,
+    backtrace: Vec<unidroid_core::Frame>,
+    stack: Vec<(u64, u64)>,
+    jni: Vec<String>,
+}
+
+impl CoreError {
+    fn from_error(error: Box<dyn std::error::Error>) -> Self {
+        match error.downcast::<Crash>() {
+            Ok(crash) => CoreError::Crash(Box::new(CrashInfo {
+                message: crash.message,
+                thread: crash.thread,
+                registers: crash.registers,
+                backtrace: crash.backtrace,
+                stack: crash.stack,
+                jni: crash.jni,
+            })),
+            Err(error) => CoreError::Message(error.to_string()),
+        }
     }
+
+    fn to_py_err(&self, py: Python<'_>) -> PyErr {
+        match self {
+            CoreError::Message(message) => PyRuntimeError::new_err(message.clone()),
+            CoreError::Crash(info) => crash_error(py, info),
+        }
+    }
+
+    fn to_py_err_attach(&self) -> PyErr {
+        Python::attach(|py| self.to_py_err(py))
+    }
+}
+
+/// 构造带属性的 `CrashError`。属性：
+///
+/// * `message: str`
+/// * `thread: int`
+/// * `registers: list[tuple[str, int]]`
+/// * `backtrace: list[tuple[int, str, str | None]]`
+/// * `stack: list[tuple[int, int]]`
+/// * `jni: list[str]`
+fn crash_error(py: Python<'_>, info: &CrashInfo) -> PyErr {
+    let err = CrashError::new_err(info.message.clone());
+    let value = err.value(py);
+    let registers: Vec<(String, u64)> = info
+        .registers
+        .iter()
+        .map(|(name, value)| (name.to_string(), *value))
+        .collect();
+    let backtrace: Vec<(u64, String, Option<String>)> = info
+        .backtrace
+        .iter()
+        .map(|frame| (frame.address, frame.location.clone(), frame.symbol.clone()))
+        .collect();
+    let _ = value.setattr("message", info.message.clone());
+    let _ = value.setattr("thread", info.thread);
+    let _ = value.setattr("registers", registers);
+    let _ = value.setattr("backtrace", backtrace);
+    let _ = value.setattr("stack", info.stack.clone());
+    let _ = value.setattr("jni", info.jni.clone());
+    err
+}
+
+fn to_py_err(error: Box<dyn std::error::Error>) -> PyErr {
+    CoreError::from_error(error).to_py_err_attach()
 }
 
 fn to_panic_err(panic: Box<dyn std::any::Any + Send>) -> PyErr {
@@ -191,6 +261,13 @@ impl PyCancelToken {
 ///
 /// 构造参数（仅列新增项，其余见 `__text_signature__`）：
 ///
+/// * `system_properties`：`dict[str, str]`，逐条写入 guest 的
+///   `ro.*`/`persist.*` 系统属性；与 `sdk_version` 同时给出时 dict 覆盖前者。
+/// * `on_event`：callable，接收单个 dict 参数。事件类型见模块文档，
+///   回调异常会被记入 `take_jni_errors()`，不会中断 guest 执行。
+///   只能在构造时设置（core 的 `on_event` 是 builder 参数）。
+/// * `policy`：`Policy` 实例，JSON 规则应答。命中规则时优先于 Python handler，
+///   未命中再落回 handler。四个 `call_*` 与 `run_constructors` 自动套用。
 /// * `instruction_budget`：每次顶层 guest 调用的指令预算。超出时抛
 ///   RuntimeError；下一次调用会自动重置预算，不需要手动复位。
 ///   `None` 与 `0` 都表示不设限（默认）。非零值会安装逐基本块的 hook。
@@ -201,17 +278,20 @@ struct PyEmulator {
     emu: UnsafeCell<Emulator>,
     process_name: String,
     busy: AtomicBool,
-    // CHANGED: JNI 回调的 Python 异常统一记入此队列，可通过 `take_jni_errors` 取出。
-    last_errors: Mutex<Vec<String>>,
+    // JNI 回调与 `on_event` 回调的 Python 异常统一记入此队列，
+    // 可通过 `take_jni_errors` 取出。用 `Arc` 是为了让构造期注册的事件闭包也能写入。
+    last_errors: Arc<Mutex<Vec<String>>>,
+    // 构造时传入的 `policy=`，四个 `call_*` 与 `run_constructors` 在 core 调用外层自动套 PolicyHandler。
+    policy: Option<Arc<Mutex<Policy>>>,
 }
 
 unsafe impl Send for PyEmulator {}
 unsafe impl Sync for PyEmulator {}
 
-/// CHANGED: RAII 独占 guard。构造时通过 `compare_exchange` 原子占用 `busy`，
+/// RAII 独占 guard。构造时通过 `compare_exchange` 原子占用 `busy`，
 /// Drop 时释放。这消除了 `emu()`/`emu_mut()` 的 check-then-act 竞态窗口。
 ///
-/// CHANGED: 当 `override_ptr` 为 `Some` 时表示这是 JNI 回调窗口内的重入访问，
+/// 当 `override_ptr` 为 `Some` 时表示这是 JNI 回调窗口内的重入访问，
 /// 直接复用 core 已经递过来的 `&mut Emulator`，既不占用也不释放 `busy`。
 struct EmuGuard<'a> {
     owner: &'a PyEmulator,
@@ -252,7 +332,7 @@ thread_local! {
     static CALLBACK_EMU: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// CHANGED: 回调窗口作用域。进入时把 `&mut Emulator` 地址写进 thread-local，
+/// 回调窗口作用域。进入时把 `&mut Emulator` 地址写进 thread-local，
 /// 退出时恢复上一个值（支持嵌套回调）。
 struct CallbackEmuScope(Option<usize>);
 
@@ -275,7 +355,7 @@ impl Drop for CallbackEmuScope {
 
 impl PyEmulator {
     fn try_lock_emu(&self) -> Result<EmuGuard<'_>, &'static str> {
-        // CHANGED: 同线程回调重入 —— core 已经借出了 `&mut Emulator`，这里直接复用，
+        // 同线程回调重入 —— core 已经借出了 `&mut Emulator`，这里直接复用，
         // 不再抢 busy（否则必然撞上外层 call_function/call_static_jni_method 的占用）。
         let self_ptr = self.ptr_usize();
         if let Some(callback_ptr) = CALLBACK_EMU.with(|slot| slot.get()) {
@@ -317,7 +397,7 @@ impl PyEmulator {
         self.emu.get() as usize
     }
 
-    /// CHANGED: RAII guard for `py.detach` path. Same atomic logic as `EmuGuard`,
+    /// RAII guard for `py.detach` path. Same atomic logic as `EmuGuard`,
     /// but named separately to make the two access patterns distinct at the type level.
     fn enter_detach(&self) -> PyResult<DetachGuard<'_>> {
         if self
@@ -352,6 +432,14 @@ impl PyEmulator {
     /// 创建模拟器。
     ///
     /// Args:
+    ///     system_properties (dict[str, str] | None): 批量写入 guest 系统属性，
+    ///         例如 `{"ro.build.version.sdk": "34", "ro.product.model": "Pixel"}`。
+    ///         与 `sdk_version` 同时给出时，dict 里的值覆盖前者。
+    ///     on_event (callable | None): 事件回调，接收一个 dict 参数。事件类型见
+    ///         `Emulator` 类文档。回调里的异常不会中断 guest 执行，而是记入
+    ///         `take_jni_errors()`。只能在构造时设置。
+    ///     policy (Policy | None): JSON 规则应答。命中规则优先于 Python handler，
+    ///         未命中再落回 handler。四个 `call_*` 与 `run_constructors` 自动套用。
     ///     instruction_budget (int | None): 每次顶层 guest 调用的指令预算。
     ///         超出时抛 RuntimeError，并在下一次调用时自动重置（不需要手动
     ///         复位）。`None` 和 `0` 都表示不设限，默认就是不设限。
@@ -360,7 +448,7 @@ impl PyEmulator {
     ///         置位后是粘性的，需要 `token.reset()` 才能继续使用。
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (rootfs=None, apk=None, process_name=None, sdk_version=None, threads=true, translation_cache_size=None, fixed_clock=None, random_seed=None, instruction_budget=None, cancel_token=None))]
+    #[pyo3(signature = (rootfs=None, apk=None, process_name=None, sdk_version=None, threads=true, translation_cache_size=None, fixed_clock=None, random_seed=None, instruction_budget=None, cancel_token=None, system_properties=None, on_event=None, policy=None))]
     fn new(
         rootfs: Option<&str>,
         apk: Option<&str>,
@@ -372,6 +460,9 @@ impl PyEmulator {
         random_seed: Option<u64>,
         instruction_budget: Option<u64>,
         cancel_token: Option<PyRef<'_, PyCancelToken>>,
+        system_properties: Option<&Bound<'_, PyDict>>,
+        on_event: Option<Py<PyAny>>,
+        policy: Option<PyRef<'_, PyPolicy>>,
     ) -> PyResult<Self> {
         catch_unwind(AssertUnwindSafe(|| {
             let mut builder = Emulator::builder();
@@ -387,6 +478,21 @@ impl PyEmulator {
             }
             if let Some(sdk) = sdk_version {
                 builder = builder.system_property("ro.build.version.sdk", sdk);
+            }
+            if let Some(properties) = system_properties {
+                for (key, value) in properties.iter() {
+                    let key = key.extract::<String>().map_err(|_| {
+                        PyRuntimeError::new_err("system_properties keys must be str")
+                    })?;
+                    let value = value.extract::<String>().map_err(|_| {
+                        PyRuntimeError::new_err(format!("system_properties['{key}'] must be str"))
+                    })?;
+                    builder = builder.system_property(key, value);
+                }
+            }
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            if let Some(callback) = on_event {
+                builder = builder.on_event(make_event_callback(callback, Arc::clone(&errors)));
             }
             builder = builder.threads(threads);
             if let Some(size) = translation_cache_size {
@@ -409,7 +515,8 @@ impl PyEmulator {
                 emu: UnsafeCell::new(emu),
                 process_name: pname,
                 busy: AtomicBool::new(false),
-                last_errors: Mutex::new(Vec::new()),
+                last_errors: errors,
+                policy: policy.map(|p| Arc::new(Mutex::new(p.0.clone()))),
             })
         }))
     }
@@ -419,7 +526,7 @@ impl PyEmulator {
         &self.process_name
     }
 
-    /// CHANGED: 获取并清空累积的 JNI 回调错误。
+    /// 获取并清空累积的 JNI 回调错误。
     fn take_jni_errors(&self) -> Vec<String> {
         let mut g = self.last_errors.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut *g)
@@ -429,11 +536,13 @@ impl PyEmulator {
         let _guard = self.enter_detach()?;
         let ptr = self.ptr_usize();
         catch_unwind(AssertUnwindSafe(|| {
-            let result: Result<usize, String> = py.detach(move || {
+            let result: Result<usize, CoreError> = py.detach(move || {
                 let emu = unsafe { &mut *(ptr as *mut Emulator) };
-                emu.load_library(&path).map(|m| m.0).map_err(err_to_string)
+                emu.load_library(&path)
+                    .map(|m| m.0)
+                    .map_err(CoreError::from_error)
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -441,13 +550,13 @@ impl PyEmulator {
         let _guard = self.enter_detach()?;
         let ptr = self.ptr_usize();
         catch_unwind(AssertUnwindSafe(|| {
-            let result: Result<usize, String> = py.detach(move || {
+            let result: Result<usize, CoreError> = py.detach(move || {
                 let emu = unsafe { &mut *(ptr as *mut Emulator) };
                 emu.load_library_without_constructors(&path)
                     .map(|m| m.0)
-                    .map_err(err_to_string)
+                    .map_err(CoreError::from_error)
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -455,13 +564,13 @@ impl PyEmulator {
         let _guard = self.enter_detach()?;
         let ptr = self.ptr_usize();
         catch_unwind(AssertUnwindSafe(|| {
-            let result: Result<usize, String> = py.detach(move || {
+            let result: Result<usize, CoreError> = py.detach(move || {
                 let emu = unsafe { &mut *(ptr as *mut Emulator) };
                 emu.load_apk_library(&name)
                     .map(|m| m.0)
-                    .map_err(err_to_string)
+                    .map_err(CoreError::from_error)
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -473,13 +582,13 @@ impl PyEmulator {
         let _guard = self.enter_detach()?;
         let ptr = self.ptr_usize();
         catch_unwind(AssertUnwindSafe(|| {
-            let result: Result<usize, String> = py.detach(move || {
+            let result: Result<usize, CoreError> = py.detach(move || {
                 let emu = unsafe { &mut *(ptr as *mut Emulator) };
                 emu.load_apk_library_without_constructors(&name)
                     .map(|m| m.0)
-                    .map_err(err_to_string)
+                    .map_err(CoreError::from_error)
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -487,12 +596,12 @@ impl PyEmulator {
         let _guard = self.enter_detach()?;
         let ptr = self.ptr_usize();
         catch_unwind(AssertUnwindSafe(|| {
-            let result: Result<u64, String> = py.detach(move || {
+            let result: Result<u64, CoreError> = py.detach(move || {
                 let emu = unsafe { &*(ptr as *const Emulator) };
                 emu.find_symbol(Module(module), &name)
-                    .map_err(err_to_string)
+                    .map_err(CoreError::from_error)
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -505,11 +614,11 @@ impl PyEmulator {
         let _guard = self.enter_detach()?;
         let ptr = self.ptr_usize();
         catch_unwind(AssertUnwindSafe(|| {
-            let result: Result<(), String> = py.detach(move || {
+            let result: Result<(), CoreError> = py.detach(move || {
                 let emu = unsafe { &mut *(ptr as *mut Emulator) };
-                emu.hook_import(&name).map_err(err_to_string)
+                emu.hook_import(&name).map_err(CoreError::from_error)
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -517,11 +626,12 @@ impl PyEmulator {
         let _guard = self.enter_detach()?;
         let ptr = self.ptr_usize();
         catch_unwind(AssertUnwindSafe(|| {
-            let result: Result<u64, String> = py.detach(move || {
+            let result: Result<u64, CoreError> = py.detach(move || {
                 let emu = unsafe { &mut *(ptr as *mut Emulator) };
-                emu.call_function(function, &args).map_err(err_to_string)
+                emu.call_function(function, &args)
+                    .map_err(CoreError::from_error)
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -536,17 +646,18 @@ impl PyEmulator {
         let _guard = guard_holder.enter_detach()?;
         let ptr = guard_holder.ptr_usize();
         let self_ref = slf.clone().unbind();
+        let policy = guard_holder.policy.clone();
         catch_unwind(AssertUnwindSafe(|| {
-            let mut jni_handler = PythonJniHandler {
+            let jni_handler = PythonJniHandler {
                 handler,
                 py_emu: self_ref,
             };
-            let result: Result<u64, String> = py.detach(move || {
-                let emu = unsafe { &mut *(ptr as *mut Emulator) };
-                emu.call_function_with(&mut jni_handler, function, &args)
-                    .map_err(err_to_string)
+            let result: Result<u64, CoreError> = py.detach(move || {
+                run_jni_call(ptr, jni_handler, policy, |emu, handler| {
+                    emu.call_function_with(handler, function, &args)
+                })
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -560,17 +671,18 @@ impl PyEmulator {
         let _guard = guard_holder.enter_detach()?;
         let ptr = guard_holder.ptr_usize();
         let self_ref = slf.clone().unbind();
+        let policy = guard_holder.policy.clone();
         catch_unwind(AssertUnwindSafe(|| {
-            let mut jni_handler = PythonJniHandler {
+            let jni_handler = PythonJniHandler {
                 handler,
                 py_emu: self_ref,
             };
-            let result: Result<u64, String> = py.detach(move || {
-                let emu = unsafe { &mut *(ptr as *mut Emulator) };
-                emu.call_jni_onload(Module(module), &mut jni_handler)
-                    .map_err(err_to_string)
+            let result: Result<u64, CoreError> = py.detach(move || {
+                run_jni_call(ptr, jni_handler, policy, |emu, handler| {
+                    emu.call_jni_onload(Module(module), handler)
+                })
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -586,18 +698,19 @@ impl PyEmulator {
         let _guard = guard_holder.enter_detach()?;
         let ptr = guard_holder.ptr_usize();
         let self_ref = slf.clone().unbind();
+        let policy = guard_holder.policy.clone();
         catch_unwind(AssertUnwindSafe(|| {
             let jni_args: Vec<JniValue> = args.iter().map(|v| v.0).collect();
-            let mut jni_handler = PythonJniHandler {
+            let jni_handler = PythonJniHandler {
                 handler,
                 py_emu: self_ref,
             };
-            let result: Result<JniValue, String> = py.detach(move || {
-                let emu = unsafe { &mut *(ptr as *mut Emulator) };
-                emu.call_static_jni_method(&mut jni_handler, &class, &method, &jni_args)
-                    .map_err(err_to_string)
+            let result: Result<JniValue, CoreError> = py.detach(move || {
+                run_jni_call(ptr, jni_handler, policy, |emu, handler| {
+                    emu.call_static_jni_method(handler, &class, &method, &jni_args)
+                })
             });
-            result.map(PyJniValue).map_err(PyRuntimeError::new_err)
+            result.map(PyJniValue).map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -614,24 +727,19 @@ impl PyEmulator {
         let _guard = guard_holder.enter_detach()?;
         let ptr = guard_holder.ptr_usize();
         let self_ref = slf.clone().unbind();
+        let policy = guard_holder.policy.clone();
         catch_unwind(AssertUnwindSafe(|| {
             let jni_args: Vec<JniValue> = args.iter().map(|v| v.0).collect();
-            let mut jni_handler = PythonJniHandler {
+            let jni_handler = PythonJniHandler {
                 handler,
                 py_emu: self_ref,
             };
-            let result: Result<JniValue, String> = py.detach(move || {
-                let emu = unsafe { &mut *(ptr as *mut Emulator) };
-                emu.call_jni_method(
-                    &mut jni_handler,
-                    &class,
-                    Handle(receiver),
-                    &method,
-                    &jni_args,
-                )
-                .map_err(err_to_string)
+            let result: Result<JniValue, CoreError> = py.detach(move || {
+                run_jni_call(ptr, jni_handler, policy, |emu, handler| {
+                    emu.call_jni_method(handler, &class, Handle(receiver), &method, &jni_args)
+                })
             });
-            result.map(PyJniValue).map_err(PyRuntimeError::new_err)
+            result.map(PyJniValue).map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -645,17 +753,18 @@ impl PyEmulator {
         let _guard = guard_holder.enter_detach()?;
         let ptr = guard_holder.ptr_usize();
         let self_ref = slf.clone().unbind();
+        let policy = guard_holder.policy.clone();
         catch_unwind(AssertUnwindSafe(|| {
-            let mut jni_handler = PythonJniHandler {
+            let jni_handler = PythonJniHandler {
                 handler,
                 py_emu: self_ref,
             };
-            let result: Result<(), String> = py.detach(move || {
-                let emu = unsafe { &mut *(ptr as *mut Emulator) };
-                emu.run_constructors(Module(module), &mut jni_handler)
-                    .map_err(err_to_string)
+            let result: Result<(), CoreError> = py.detach(move || {
+                run_jni_call(ptr, jni_handler, policy, |emu, handler| {
+                    emu.run_constructors(Module(module), handler)
+                })
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -713,7 +822,7 @@ impl PyEmulator {
         Ok(())
     }
 
-    /// CHANGED: 单次 `emu_mut()` 占用，避免每个 match 分支重复 CAS。
+    /// 单次 `emu_mut()` 占用，避免每个 match 分支重复 CAS。
     fn new_object(&self, class: &str, value: PyJniValue) -> PyResult<u64> {
         let mut guard = self.emu_mut()?;
         Ok(match value.0 {
@@ -1023,11 +1132,11 @@ impl PyEmulator {
         let _guard = self.enter_detach()?;
         let ptr = self.ptr_usize();
         catch_unwind(AssertUnwindSafe(|| {
-            let result: Result<Vec<u64>, String> = py.detach(move || {
+            let result: Result<Vec<u64>, CoreError> = py.detach(move || {
                 let emu = unsafe { &*(ptr as *const Emulator) };
-                emu.search(&pattern).map_err(err_to_string)
+                emu.search(&pattern).map_err(CoreError::from_error)
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -1035,7 +1144,7 @@ impl PyEmulator {
         let _guard = self.enter_detach()?;
         let ptr = self.ptr_usize();
         catch_unwind(AssertUnwindSafe(|| {
-            let result: Result<Vec<PyCryptoConstant>, String> = py.detach(move || {
+            let result: Result<Vec<PyCryptoConstant>, CoreError> = py.detach(move || {
                 let emu = unsafe { &*(ptr as *const Emulator) };
                 emu.crypto_constants()
                     .map(|v| {
@@ -1047,9 +1156,9 @@ impl PyEmulator {
                             })
                             .collect()
                     })
-                    .map_err(err_to_string)
+                    .map_err(CoreError::from_error)
             });
-            result.map_err(PyRuntimeError::new_err)
+            result.map_err(|e| e.to_py_err(py))
         }))
     }
 
@@ -1062,39 +1171,7 @@ impl PyEmulator {
     }
 
     fn snapshot(&self) -> PyResult<PySnapshot> {
-        wrap_result!(self.emu()?.snapshot().map(|s| PySnapshot {
-            thread: s.thread,
-            #[allow(clippy::map_identity)]
-            registers: s.registers.into_iter().map(|(n, v)| (n, v)).collect(),
-            modules: s
-                .modules
-                .into_iter()
-                .map(|m| PyModuleInfo {
-                    name: m.name,
-                    path: m.path.to_string_lossy().into_owned(),
-                    base: m.base,
-                    size: m.size,
-                })
-                .collect(),
-            memory: s
-                .memory
-                .into_iter()
-                .map(|(m, bytes)| (
-                    PyMapping {
-                        start: m.start,
-                        end: m.end,
-                        perms: m.perms,
-                        name: m.name,
-                    },
-                    bytes
-                ))
-                .collect(),
-            heap: s
-                .heap
-                .into_iter()
-                .map(PyAllocation::from_allocation)
-                .collect(),
-        }))
+        wrap_result!(self.emu()?.snapshot().map(PySnapshot::from_core))
     }
 
     fn trace(&self) -> PyResult<PyTrace> {
@@ -1141,6 +1218,17 @@ impl PyEmulator {
         wrap_result!(self.emu()?.module_bytes(Module(module)).map(|b| b.to_vec()))
     }
 
+    /// 读取库元数据（不重新解析 ELF，也不执行 guest 代码）。
+    ///
+    /// 返回 `LibraryInfo(arm64, needed, exports)`：
+    /// `arm64` 是否 64 位、`needed` 依赖库名、`exports` 动态符号表里的导出符号。
+    fn library_info(&self, module: usize) -> PyResult<PyLibraryInfo> {
+        wrap_result!(self
+            .emu()?
+            .library_info(Module(module))
+            .map(PyLibraryInfo::from_info))
+    }
+
     fn apk_info(&self) -> PyResult<Option<PyApk>> {
         Ok(self.emu()?.apk().map(|a| PyApk {
             path: a.path.to_string_lossy().into_owned(),
@@ -1151,6 +1239,58 @@ impl PyEmulator {
             signers: a.signers.clone(),
             signing_history: a.signing_history.clone(),
         }))
+    }
+
+    /// 修改 APK 元数据。未传的参数保持原值。
+    ///
+    /// Args:
+    ///     path (str | None): APK 路径（写入 core 的 `Apk.path`）。
+    ///     package (str | None): 包名。
+    ///     version_name (str | None): 版本名。
+    ///     version_code (int | None): 版本号。
+    ///     signatures (list[bytes] | None): 替换签名列表。
+    ///     signers (list[bytes] | None): 替换签名者列表。
+    ///     signing_history (list[bytes] | None): 替换签名历史。
+    ///
+    /// 没有加载 APK 时抛 RuntimeError。修改后可再用 `apk_info()` 读回。
+    #[pyo3(signature = (path=None, package=None, version_name=None, version_code=None, signatures=None, signers=None, signing_history=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn set_apk_metadata(
+        &self,
+        path: Option<String>,
+        package: Option<String>,
+        version_name: Option<String>,
+        version_code: Option<i64>,
+        signatures: Option<Vec<Vec<u8>>>,
+        signers: Option<Vec<Vec<u8>>>,
+        signing_history: Option<Vec<Vec<u8>>>,
+    ) -> PyResult<()> {
+        let mut guard = self.emu_mut()?;
+        let apk = guard
+            .apk_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("no APK is loaded"))?;
+        if let Some(path) = path {
+            apk.path = std::path::PathBuf::from(path);
+        }
+        if let Some(package) = package {
+            apk.package = package;
+        }
+        if let Some(version_name) = version_name {
+            apk.version_name = Some(version_name);
+        }
+        if let Some(version_code) = version_code {
+            apk.version_code = version_code;
+        }
+        if let Some(signatures) = signatures {
+            apk.signatures = signatures;
+        }
+        if let Some(signers) = signers {
+            apk.signers = signers;
+        }
+        if let Some(signing_history) = signing_history {
+            apk.signing_history = signing_history;
+        }
+        Ok(())
     }
 
     fn heap(&self) -> PyResult<Vec<PyAllocation>> {
@@ -1188,13 +1328,234 @@ fn parse_primitive_type(kind: &str) -> PyResult<PrimitiveType> {
     parse_primitive_type_inner(kind).map_err(PyRuntimeError::new_err)
 }
 
+/// 把 core 的 `Event` 转成 Python dict。`kind` 字段是事件名，其余字段按变体展开。
+///
+/// 事件类型：
+///
+/// * `output`：`fd`、`text`
+/// * `jni`：`function`、`details`、`from`
+/// * `jni_call`：`function`、`class`、`name`、`signature`、`args`、`from`
+/// * `syscall`：`name`、`number`、`args`、`result`、`errno`、`at`、`from`
+/// * `call`：`function`、`module`、`args`、`from`
+/// * `function_call`：`to`、`address`、`args`、`from`
+/// * `instruction`：`at`、`address`、`bytes`、`text`、`read`、`written`、`memory`
+/// * `watch`：`at`、`pc`、`address`、`size`、`write`、`value`、`thread`、`callers`
+/// * `tracepoint`：`at`、`address`、`thread`、`values`
+/// * `warning`：`message`
+fn event_to_dict<'py>(py: Python<'py>, event: &Event) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    match event {
+        Event::Output { fd, text } => {
+            dict.set_item("kind", "output")?;
+            dict.set_item("fd", *fd)?;
+            dict.set_item("text", text)?;
+        }
+        Event::Jni {
+            function,
+            details,
+            from,
+        } => {
+            dict.set_item("kind", "jni")?;
+            dict.set_item("function", function)?;
+            dict.set_item("details", details)?;
+            dict.set_item("from", from)?;
+        }
+        Event::JniCall {
+            function,
+            class,
+            name,
+            signature,
+            args,
+            from,
+        } => {
+            dict.set_item("kind", "jni_call")?;
+            dict.set_item("function", function)?;
+            dict.set_item("class", class)?;
+            dict.set_item("name", name)?;
+            dict.set_item("signature", signature)?;
+            dict.set_item("args", args)?;
+            dict.set_item("from", from)?;
+        }
+        Event::Syscall {
+            name,
+            number,
+            args,
+            result,
+            errno,
+            at,
+            from,
+        } => {
+            dict.set_item("kind", "syscall")?;
+            dict.set_item("name", name)?;
+            dict.set_item("number", *number)?;
+            dict.set_item("args", args)?;
+            dict.set_item("result", *result)?;
+            dict.set_item("errno", errno)?;
+            dict.set_item("at", at)?;
+            dict.set_item("from", from)?;
+        }
+        Event::Call {
+            function,
+            module,
+            args,
+            from,
+        } => {
+            dict.set_item("kind", "call")?;
+            dict.set_item("function", function)?;
+            dict.set_item("module", module)?;
+            dict.set_item("args", args)?;
+            dict.set_item("from", from)?;
+        }
+        Event::FunctionCall {
+            to,
+            address,
+            args,
+            from,
+        } => {
+            dict.set_item("kind", "function_call")?;
+            dict.set_item("to", to)?;
+            dict.set_item("address", *address)?;
+            dict.set_item("args", args)?;
+            dict.set_item("from", from)?;
+        }
+        Event::Instruction {
+            at,
+            address,
+            bytes,
+            text,
+            read,
+            written,
+            memory,
+        } => {
+            dict.set_item("kind", "instruction")?;
+            dict.set_item("at", at)?;
+            dict.set_item("address", *address)?;
+            dict.set_item("bytes", bytes)?;
+            dict.set_item("text", text)?;
+            dict.set_item("read", read)?;
+            dict.set_item("written", written)?;
+            let accesses: Vec<Bound<'py, PyDict>> = memory
+                .iter()
+                .map(|access| {
+                    let item = PyDict::new(py);
+                    item.set_item("write", access.write)?;
+                    item.set_item("address", access.address)?;
+                    item.set_item("size", access.size)?;
+                    item.set_item("value", access.value)?;
+                    Ok(item)
+                })
+                .collect::<PyResult<_>>()?;
+            dict.set_item("memory", accesses)?;
+        }
+        Event::Watch {
+            at,
+            pc,
+            address,
+            size,
+            write,
+            value,
+            thread,
+            callers,
+        } => {
+            dict.set_item("kind", "watch")?;
+            dict.set_item("at", at)?;
+            dict.set_item("pc", *pc)?;
+            dict.set_item("address", *address)?;
+            dict.set_item("size", *size)?;
+            dict.set_item("write", *write)?;
+            dict.set_item("value", *value)?;
+            dict.set_item("thread", *thread)?;
+            dict.set_item("callers", callers)?;
+        }
+        Event::Tracepoint {
+            at,
+            address,
+            thread,
+            values,
+        } => {
+            dict.set_item("kind", "tracepoint")?;
+            dict.set_item("at", at)?;
+            dict.set_item("address", *address)?;
+            dict.set_item("thread", *thread)?;
+            dict.set_item("values", values)?;
+        }
+        Event::Warning { message } => {
+            dict.set_item("kind", "warning")?;
+            dict.set_item("message", message)?;
+        }
+    }
+    Ok(dict)
+}
+
+/// 构造 core 需要的事件闭包：`FnMut(&Event) + 'static`。
+///
+/// 事件在 guest 执行线程上触发，这里用 `Python::attach` 重入解释器。
+/// 回调里的异常 / panic 一律记入 `errors`（即 `take_jni_errors()` 的来源），
+/// 绝不让异常穿透到 core 的 guest 执行路径。
+fn make_event_callback(
+    callback: Py<PyAny>,
+    errors: Arc<Mutex<Vec<String>>>,
+) -> impl FnMut(&Event) + 'static {
+    move |event: &Event| {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            Python::attach(|py| {
+                let dict = event_to_dict(py, event)?;
+                callback.bind(py).call1((dict,))?;
+                Ok::<(), PyErr>(())
+            })
+        }));
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let mut slot = errors.lock().unwrap_or_else(|p| p.into_inner());
+                slot.push(error.to_string());
+            }
+            Err(panic) => {
+                let mut slot = errors.lock().unwrap_or_else(|p| p.into_inner());
+                slot.push(format!("on_event panic: {}", panic_message(&panic)));
+            }
+        }
+    }
+}
+
+fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".into()
+    }
+}
+
+/// 统一的 JNI 调用入口：`policy=` 存在时先套 `PolicyHandler`（命中规则优先，
+/// 未命中回落 Python handler），并把 policy 自身的应答错误上浮。
+fn run_jni_call<T>(
+    ptr: usize,
+    mut jni_handler: PythonJniHandler,
+    policy: Option<Arc<Mutex<Policy>>>,
+    call: impl FnOnce(&mut Emulator, &mut dyn JniHandler) -> unidroid_core::Result<T>,
+) -> Result<T, CoreError> {
+    let emu = unsafe { &mut *(ptr as *mut Emulator) };
+    match policy {
+        Some(policy) => {
+            let mut guard = policy.lock().unwrap_or_else(|p| p.into_inner());
+            let policy_ref: &mut Policy = &mut guard;
+            let mut handler = policy_ref.handler(&mut jni_handler);
+            let result = call(emu, &mut handler);
+            handler.finish(result).map_err(CoreError::from_error)
+        }
+        None => call(emu, &mut jni_handler).map_err(CoreError::from_error),
+    }
+}
+
 struct PythonJniHandler {
     handler: Py<PyAny>,
     py_emu: Py<PyEmulator>,
 }
 
 impl PythonJniHandler {
-    /// CHANGED: 统一将 Python 异常记录到所属 `PyEmulator` 的 `last_errors`。
+    /// 统一将 Python 异常记录到所属 `PyEmulator` 的 `last_errors`。
     fn record_error(&self, py: Python<'_>, err: PyErr) {
         if let Ok(emu) = self.py_emu.bind(py).try_borrow() {
             let mut errs = emu.last_errors.lock().unwrap_or_else(|p| p.into_inner());
@@ -1228,7 +1589,7 @@ impl PythonJniHandler {
     }
 }
 
-/// CHANGED: `bool::into_pyobject` returns `Borrowed<PyBool>`, which needs `.to_owned()`
+/// `bool::into_pyobject` returns `Borrowed<PyBool>`, which needs `.to_owned()`
 /// to convert to `Bound<PyBool>` before `.into_any()` can consume it.
 fn jni_value_to_py(py: Python<'_>, value: JniValue) -> PyResult<Bound<'_, PyAny>> {
     match value {
@@ -1250,6 +1611,9 @@ impl JniHandler for PythonJniHandler {
         let _callback_scope = CallbackEmuScope::enter(emu);
         Python::attach(|py| {
             let handler = self.handler.bind(py);
+            if let Ok(mut probe) = handler.extract::<PyRefMut<PyProbe>>() {
+                return JniHandler::import(&mut probe.probe, emu, call);
+            }
             let py_emu = self.py_emu.bind(py);
             let args_dict = PyDict::new(py);
             if args_dict.set_item("name", call.name).is_err() {
@@ -1284,6 +1648,9 @@ impl JniHandler for PythonJniHandler {
         let _callback_scope = CallbackEmuScope::enter(emu);
         Python::attach(|py| {
             let handler = self.handler.bind(py);
+            if let Ok(mut probe) = handler.extract::<PyRefMut<PyProbe>>() {
+                return JniHandler::stopped(&mut probe.probe, emu, stop);
+            }
             let py_emu = self.py_emu.bind(py);
             let stop_dict = PyDict::new(py);
             if stop_dict
@@ -1356,6 +1723,9 @@ impl JniHandler for PythonJniHandler {
         let _callback_scope = CallbackEmuScope::enter(emu);
         Python::attach(|py| {
             let handler = self.handler.bind(py);
+            if let Ok(mut probe) = handler.extract::<PyRefMut<PyProbe>>() {
+                return JniHandler::is_assignable(&mut probe.probe, emu, from, to);
+            }
             let py_emu = self.py_emu.bind(py);
             match handler.call_method1("is_assignable", (py_emu, from, to)) {
                 Ok(r) => r.extract::<bool>().ok(),
@@ -1372,6 +1742,9 @@ impl JniHandler for PythonJniHandler {
         let _callback_scope = CallbackEmuScope::enter(emu);
         Python::attach(|py| {
             let handler = self.handler.bind(py);
+            if let Ok(mut probe) = handler.extract::<PyRefMut<PyProbe>>() {
+                return JniHandler::member(&mut probe.probe, emu, call);
+            }
             let py_emu = self.py_emu.bind(py);
             let call_dict = match self.make_call_dict(py, call) {
                 Ok(d) => d,
@@ -1388,6 +1761,151 @@ impl JniHandler for PythonJniHandler {
                 }
             }
         })
+    }
+}
+
+/// JNI 调用记录器，可直接作为 handler 传给 `call_*`。
+///
+/// 命中过的调用按 (op, static, class, name, signature) 去重计数，用 `calls()`
+/// 取回。所有调用返回对应类型的零值（object=0 / int=0 / boolean=False ...），
+/// 不执行任何 Python 回调。
+#[pyclass(name = "Probe")]
+#[derive(Default)]
+struct PyProbe {
+    probe: Probe,
+}
+
+#[pymethods]
+impl PyProbe {
+    #[new]
+    fn new() -> Self {
+        PyProbe {
+            probe: Probe::default(),
+        }
+    }
+
+    /// 已记录的调用列表（按首次出现顺序）。
+    fn calls(&self) -> Vec<PyProbedCall> {
+        self.probe
+            .calls()
+            .iter()
+            .map(|c| PyProbedCall {
+                op: c.op.to_string(),
+                is_static: c.is_static,
+                class: c.class.clone(),
+                name: c.name.clone(),
+                signature: c.signature.clone(),
+                count: c.count,
+                from: c.from.clone(),
+            })
+            .collect()
+    }
+
+    fn __len__(&self) -> usize {
+        self.probe.calls().len()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Probe(calls={})", self.probe.calls().len())
+    }
+}
+
+/// 单条 JNI 调用记录。
+#[pyclass(name = "ProbedCall", skip_from_py_object)]
+#[derive(Clone)]
+struct PyProbedCall {
+    op: String,
+    is_static: bool,
+    class: String,
+    name: String,
+    signature: String,
+    count: usize,
+    from: String,
+}
+
+#[pymethods]
+impl PyProbedCall {
+    #[getter]
+    fn op(&self) -> &str {
+        &self.op
+    }
+    #[getter]
+    fn is_static(&self) -> bool {
+        self.is_static
+    }
+    #[getter]
+    fn class(&self) -> &str {
+        &self.class
+    }
+    /// `class` 是 Python 关键字，无法用 `call.class` 点号访问；这里给一个
+    /// `class_` 别名，等价于 `getattr(call, "class")`。
+    #[getter]
+    fn class_(&self) -> &str {
+        &self.class
+    }
+    #[getter]
+    fn name(&self) -> &str {
+        &self.name
+    }
+    #[getter]
+    fn signature(&self) -> &str {
+        &self.signature
+    }
+    #[getter]
+    fn count(&self) -> usize {
+        self.count
+    }
+    #[getter]
+    fn from(&self) -> &str {
+        &self.from
+    }
+
+    /// `from` 是 Python 关键字，无法用 `call.from` 点号访问；这里给一个
+    /// `from_` 别名，等价于 `getattr(call, "from")`。
+    #[getter]
+    fn from_(&self) -> &str {
+        &self.from
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ProbedCall({}{} {}#{} {} count={})",
+            self.op,
+            if self.is_static { " static" } else { "" },
+            self.class,
+            self.name,
+            self.signature,
+            self.count
+        )
+    }
+}
+
+/// JSON 规则应答策略。
+///
+/// 规则按数组顺序匹配：`op` / `static` / `class` / `name` / `signature` /
+/// `from` / `to` 是匹配条件（省略即通配），`value` / `values` 是应答值。
+/// 传给 `Emulator(policy=...)` 后，四个 `call_*` 与 `run_constructors` 会自动套用：命中规则的调用
+/// 由 policy 直接应答，未命中的落回 Python handler。
+#[pyclass(name = "Policy", skip_from_py_object)]
+#[derive(Clone)]
+struct PyPolicy(Policy);
+
+#[pymethods]
+impl PyPolicy {
+    /// 从 JSON 文件加载。
+    #[staticmethod]
+    fn load(path: &str) -> PyResult<Self> {
+        wrap_result!(Policy::load(path).map(PyPolicy))
+    }
+
+    /// 从 JSON 文本解析。
+    #[staticmethod]
+    fn parse(text: &str) -> PyResult<Self> {
+        wrap_result!(Policy::parse(text).map(PyPolicy))
+    }
+
+    fn __repr__(&self) -> String {
+        "Policy(...)".to_string()
     }
 }
 
@@ -1468,7 +1986,7 @@ impl PyJniValue {
         }
     }
 
-    /// CHANGED: `bool::into_pyobject` returns `Borrowed<PyBool>`, which needs `.to_owned()`
+    /// `bool::into_pyobject` returns `Borrowed<PyBool>`, which needs `.to_owned()`
     /// to convert to `Bound<PyBool>` before `.into_any()` can consume it.
     fn value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match &self.0 {
@@ -1649,6 +2167,11 @@ impl PyReflectedMember {
     fn class(&self) -> &str {
         &self.class
     }
+    /// `class` 是 Python 关键字；别名等价于 `getattr(member, "class")`。
+    #[getter]
+    fn class_(&self) -> &str {
+        &self.class
+    }
     #[getter]
     fn name(&self) -> &str {
         &self.name
@@ -1757,7 +2280,65 @@ impl PySnapshot {
     }
 
     fn save(&self, path: &str) -> PyResult<()> {
-        wrap_result!(CoreSnapshot {
+        wrap_result!(self.to_core().save(path))
+    }
+
+    /// 与另一份快照对比，返回 `Diff`。
+    ///
+    /// `self` 是 before，`other` 是 after。用 `Diff.report()` 拿人读文本，
+    /// 或用 `registers` / `mapped` / `unmapped` / `changes` / `allocated` / `freed`
+    /// 取结构化差异。
+    fn diff(&self, other: &PySnapshot) -> PyDiff {
+        PyDiff(self.to_core().diff(&other.to_core()))
+    }
+
+    #[staticmethod]
+    fn load(path: &str) -> PyResult<PySnapshot> {
+        wrap_result!(CoreSnapshot::load(path).map(PySnapshot::from_core))
+    }
+}
+
+impl PySnapshot {
+    fn from_core(s: CoreSnapshot) -> Self {
+        PySnapshot {
+            thread: s.thread,
+            #[allow(clippy::map_identity)]
+            registers: s.registers.into_iter().map(|(n, v)| (n, v)).collect(),
+            modules: s
+                .modules
+                .into_iter()
+                .map(|m| PyModuleInfo {
+                    name: m.name,
+                    path: m.path.to_string_lossy().into_owned(),
+                    base: m.base,
+                    size: m.size,
+                })
+                .collect(),
+            memory: s
+                .memory
+                .into_iter()
+                .map(|(m, bytes)| {
+                    (
+                        PyMapping {
+                            start: m.start,
+                            end: m.end,
+                            perms: m.perms,
+                            name: m.name,
+                        },
+                        bytes,
+                    )
+                })
+                .collect(),
+            heap: s
+                .heap
+                .into_iter()
+                .map(PyAllocation::from_allocation)
+                .collect(),
+        }
+    }
+
+    fn to_core(&self) -> CoreSnapshot {
+        CoreSnapshot {
             thread: self.thread,
             registers: self.registers.clone(),
             modules: self
@@ -1785,44 +2366,6 @@ impl PySnapshot {
                 .collect(),
             heap: self.heap.iter().map(|a| a.to_allocation()).collect(),
         }
-        .save(path))
-    }
-
-    #[staticmethod]
-    fn load(path: &str) -> PyResult<PySnapshot> {
-        wrap_result!(CoreSnapshot::load(path).map(|s| PySnapshot {
-            thread: s.thread,
-            #[allow(clippy::map_identity)]
-            registers: s.registers.into_iter().map(|(n, v)| (n, v)).collect(),
-            modules: s
-                .modules
-                .into_iter()
-                .map(|m| PyModuleInfo {
-                    name: m.name,
-                    path: m.path.to_string_lossy().into_owned(),
-                    base: m.base,
-                    size: m.size,
-                })
-                .collect(),
-            memory: s
-                .memory
-                .into_iter()
-                .map(|(m, bytes)| (
-                    PyMapping {
-                        start: m.start,
-                        end: m.end,
-                        perms: m.perms,
-                        name: m.name,
-                    },
-                    bytes
-                ))
-                .collect(),
-            heap: s
-                .heap
-                .into_iter()
-                .map(PyAllocation::from_allocation)
-                .collect(),
-        }))
     }
 }
 
@@ -2126,6 +2669,192 @@ impl PyReferrer {
     }
 }
 
+/// 已加载库的元数据。
+#[pyclass(name = "LibraryInfo", skip_from_py_object)]
+#[derive(Clone)]
+struct PyLibraryInfo {
+    arm64: bool,
+    needed: Vec<String>,
+    exports: Vec<String>,
+}
+
+impl PyLibraryInfo {
+    fn from_info(info: LibraryInfo) -> Self {
+        PyLibraryInfo {
+            arm64: info.arm64,
+            needed: info.needed,
+            exports: info.exports,
+        }
+    }
+}
+
+#[pymethods]
+impl PyLibraryInfo {
+    /// 是否 64 位（aarch64）库。
+    #[getter]
+    fn arm64(&self) -> bool {
+        self.arm64
+    }
+    /// 依赖库名（ELF `DT_NEEDED`）。
+    #[getter]
+    fn needed(&self) -> Vec<String> {
+        self.needed.clone()
+    }
+    /// 动态符号表里的导出符号，按表内顺序。
+    #[getter]
+    fn exports(&self) -> Vec<String> {
+        self.exports.clone()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LibraryInfo(arm64={}, needed={}, exports={})",
+            self.arm64,
+            self.needed.len(),
+            self.exports.len()
+        )
+    }
+}
+
+/// 两份快照的差异。`self` 是 before，`other` 是 after。
+#[pyclass(name = "Diff", skip_from_py_object)]
+struct PyDiff(Diff);
+
+#[pymethods]
+impl PyDiff {
+    /// 变化的寄存器：`list[tuple[name, before, after]]`。
+    #[getter]
+    fn registers(&self) -> Vec<(String, u64, u64)> {
+        self.0.registers.clone()
+    }
+    /// 新出现的映射。
+    #[getter]
+    fn mapped(&self) -> Vec<PyMapping> {
+        self.0
+            .mapped
+            .iter()
+            .map(|m| PyMapping {
+                start: m.start,
+                end: m.end,
+                perms: m.perms.clone(),
+                name: m.name.clone(),
+            })
+            .collect()
+    }
+    /// 消失的映射。
+    #[getter]
+    fn unmapped(&self) -> Vec<PyMapping> {
+        self.0
+            .unmapped
+            .iter()
+            .map(|m| PyMapping {
+                start: m.start,
+                end: m.end,
+                perms: m.perms.clone(),
+                name: m.name.clone(),
+            })
+            .collect()
+    }
+    /// 内存内容变化。
+    #[getter]
+    fn changes(&self) -> Vec<PyChange> {
+        self.0.changes.iter().map(PyChange::from_change).collect()
+    }
+    /// 新分配的对象。
+    #[getter]
+    fn allocated(&self) -> Vec<PyAllocation> {
+        self.0
+            .allocated
+            .iter()
+            .cloned()
+            .map(PyAllocation::from_allocation)
+            .collect()
+    }
+    /// 被释放的对象。
+    #[getter]
+    fn freed(&self) -> Vec<PyAllocation> {
+        self.0
+            .freed
+            .iter()
+            .cloned()
+            .map(PyAllocation::from_allocation)
+            .collect()
+    }
+
+    /// 人读的差异报告。
+    fn report(&self) -> String {
+        self.0.report()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Diff(registers={}, changes={}, allocated={}, freed={})",
+            self.0.registers.len(),
+            self.0.changes.len(),
+            self.0.allocated.len(),
+            self.0.freed.len()
+        )
+    }
+}
+
+/// 单段内存变化。
+#[pyclass(name = "Change", skip_from_py_object)]
+#[derive(Clone)]
+struct PyChange {
+    address: u64,
+    location: String,
+    before: Vec<u8>,
+    after: Vec<u8>,
+    allocation: Option<(u64, u64)>,
+}
+
+impl PyChange {
+    fn from_change(change: &Change) -> Self {
+        PyChange {
+            address: change.address,
+            location: change.location.clone(),
+            before: change.before.clone(),
+            after: change.after.clone(),
+            allocation: change.allocation,
+        }
+    }
+}
+
+#[pymethods]
+impl PyChange {
+    #[getter]
+    fn address(&self) -> u64 {
+        self.address
+    }
+    #[getter]
+    fn location(&self) -> &str {
+        &self.location
+    }
+    #[getter]
+    fn before(&self) -> Vec<u8> {
+        self.before.clone()
+    }
+    #[getter]
+    fn after(&self) -> Vec<u8> {
+        self.after.clone()
+    }
+    /// 变化落在某个堆对象内时给出 `(地址, 大小)`。
+    #[getter]
+    fn allocation(&self) -> Option<(u64, u64)> {
+        self.allocation
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Change(0x{:x} {} {} -> {} bytes)",
+            self.address,
+            self.location,
+            self.before.len(),
+            self.after.len()
+        )
+    }
+}
+
 #[pyclass(name = "ApkInfo", skip_from_py_object)]
 #[derive(Clone)]
 struct PyApk {
@@ -2190,6 +2919,13 @@ fn _unidroid(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTarget>()?;
     m.add_class::<PyReferrer>()?;
     m.add_class::<PyApk>()?;
+    m.add_class::<PyLibraryInfo>()?;
+    m.add_class::<PyDiff>()?;
+    m.add_class::<PyChange>()?;
+    m.add_class::<PyProbe>()?;
+    m.add_class::<PyProbedCall>()?;
+    m.add_class::<PyPolicy>()?;
+    m.add("CrashError", m.py().get_type::<CrashError>())?;
     Ok(())
 }
 
@@ -2220,7 +2956,7 @@ mod tests {
         let outer = CallbackEmuScope::enter_ptr(0x1000);
         assert_eq!(CALLBACK_EMU.with(|slot| slot.get()), Some(0x1000));
         {
-            let inner = CallbackEmuScope::enter_ptr(0x2000);
+            let _inner = CallbackEmuScope::enter_ptr(0x2000);
             assert_eq!(CALLBACK_EMU.with(|slot| slot.get()), Some(0x2000));
         }
         assert_eq!(CALLBACK_EMU.with(|slot| slot.get()), Some(0x1000));
@@ -2432,7 +3168,7 @@ mod tests {
     #[test]
     fn emu_guard_drop_releases_busy() {
         let emu = Emulator::builder()
-            .rootfs(&rootfs())
+            .rootfs(rootfs())
             .threads(false)
             .build()
             .expect("failed to build emulator");
@@ -2440,7 +3176,8 @@ mod tests {
             emu: UnsafeCell::new(emu),
             process_name: "test".into(),
             busy: AtomicBool::new(false),
-            last_errors: Mutex::new(Vec::new()),
+            last_errors: Arc::new(Mutex::new(Vec::new())),
+            policy: None,
         };
         assert!(!py_emu.busy.load(Ordering::Acquire));
         {
@@ -2454,7 +3191,7 @@ mod tests {
     #[test]
     fn emu_guard_double_lock_fails() {
         let emu = Emulator::builder()
-            .rootfs(&rootfs())
+            .rootfs(rootfs())
             .threads(false)
             .build()
             .expect("failed to build emulator");
@@ -2462,7 +3199,8 @@ mod tests {
             emu: UnsafeCell::new(emu),
             process_name: "test".into(),
             busy: AtomicBool::new(false),
-            last_errors: Mutex::new(Vec::new()),
+            last_errors: Arc::new(Mutex::new(Vec::new())),
+            policy: None,
         };
         let _guard1 = py_emu.try_lock_emu().expect("first lock should succeed");
         match py_emu.try_lock_emu() {
@@ -2474,7 +3212,7 @@ mod tests {
     #[test]
     fn emu_guard_panic_safe() {
         let emu = Emulator::builder()
-            .rootfs(&rootfs())
+            .rootfs(rootfs())
             .threads(false)
             .build()
             .expect("failed to build emulator");
@@ -2482,7 +3220,8 @@ mod tests {
             emu: UnsafeCell::new(emu),
             process_name: "test".into(),
             busy: AtomicBool::new(false),
-            last_errors: Mutex::new(Vec::new()),
+            last_errors: Arc::new(Mutex::new(Vec::new())),
+            policy: None,
         };
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let _guard = py_emu.try_lock_emu().expect("lock should succeed");
@@ -2496,7 +3235,7 @@ mod tests {
     #[test]
     fn take_jni_errors_drains() {
         let emu = Emulator::builder()
-            .rootfs(&rootfs())
+            .rootfs(rootfs())
             .threads(false)
             .build()
             .expect("failed to build emulator");
@@ -2504,7 +3243,8 @@ mod tests {
             emu: UnsafeCell::new(emu),
             process_name: "test".into(),
             busy: AtomicBool::new(false),
-            last_errors: Mutex::new(vec!["err1".into(), "err2".into()]),
+            last_errors: Arc::new(Mutex::new(vec!["err1".into(), "err2".into()])),
+            policy: None,
         };
         let errors = py_emu.take_jni_errors();
         assert_eq!(errors, vec!["err1", "err2"]);

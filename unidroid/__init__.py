@@ -1,6 +1,7 @@
 from unidroid._unidroid import (
     Emulator as _RawEmulator,
     CancelToken,
+    CrashError,
     JniValue as _JniValue,
     Trace,
     ModuleInfo,
@@ -11,12 +12,18 @@ from unidroid._unidroid import (
     CryptoConstant,
     Checkpoint,
     Snapshot,
+    Diff,
+    Change,
     Allocation,
     HeapObject,
     Field,
     Target,
     Referrer,
     ApkInfo,
+    LibraryInfo,
+    Probe,
+    ProbedCall,
+    Policy,
 )
 
 from unidroid.helpers import (
@@ -46,6 +53,24 @@ class Emulator:
 
     Automatically wraps ``JniHandler`` subclass instances so you can
     pass them directly without calling ``_wrap_handler`` yourself.
+
+    Extra constructor keywords:
+
+    ``system_properties={"ro.build.version.sdk": "34", ...}``
+        Batch-write guest system properties. Overrides ``sdk_version`` for
+        the same key.
+
+    ``on_event=callback``
+        Receive a dict per core event (``kind`` is the event name, see
+        ``Emulator.on_event`` docs in Rust). Exceptions raised in the
+        callback are collected into ``take_jni_errors()`` instead of
+        breaking guest execution. Constructor-only: core registers it on
+        the builder.
+
+    ``policy=Policy.load(path)``
+        JSON rule responses. Rules take precedence over the Python handler;
+        unmatched calls fall back to it. The four ``call_*`` methods plus
+        ``run_constructors`` apply it automatically.
 
     Two extra constructor keywords guard against a guest that spins forever:
 
@@ -96,9 +121,12 @@ __all__ = [
     "ApkInfo",
     "BlockCount",
     "CancelToken",
+    "Change",
     "Checkpoint",
+    "CrashError",
     "CryptoConstant",
     "DefaultHandler",
+    "Diff",
     "Emulator",
     "Field",
     "Frame",
@@ -109,8 +137,12 @@ __all__ = [
     "JniOp",
     "JniTypeCode",
     "JniValue",
+    "LibraryInfo",
     "Mapping",
     "ModuleInfo",
+    "Policy",
+    "Probe",
+    "ProbedCall",
     "ReflectedMember",
     "Referrer",
     "SimpleHandler",
