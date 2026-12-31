@@ -8,9 +8,9 @@ on:
         required: true
         type: string
       core_tag:
-        description: "unidroid-core tag to pin (e.g. v0.8.7). Use the current pin when only the bindings change."
+        description: "unidroid-core tag to pin (e.g. v0.8.9). Use the current pin when only the bindings change."
         required: false
-        default: "v0.8.7"
+        default: "v0.8.9"
         type: string
   push:
     tags: ["v*"]
@@ -35,7 +35,7 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             version="${VERSION#v}"
-            core_tag="v$(printf '%s' "${CORE_TAG:-v0.8.7}" | sed 's/^v//')"
+            core_tag="v$(printf '%s' "${CORE_TAG:-v0.8.9}" | sed 's/^v//')"
             python3 -c "
           import re, sys
           version = sys.argv[1].lstrip('v')
@@ -47,7 +47,7 @@ jobs:
           with open('Cargo.toml', 'w') as f:
               f.write(content)
           print('Patched package version to ' + version + ', core tag to ' + core_tag)
-          " "${VERSION}" "${CORE_TAG:-v0.8.7}"
+          " "${VERSION}" "${CORE_TAG:-v0.8.9}"
             tag="v${version}"
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"

@@ -67,6 +67,16 @@ class Emulator:
         breaking guest execution. Constructor-only: core registers it on
         the builder.
 
+    ``statfs={"/sdcard": {"f_blocks": 120000000}}``
+        Override guest ``statfs`` results per path prefix. Longest prefix wins;
+        omitted fields keep that prefix's built-in default. Valid fields:
+        ``f_type``, ``f_bsize``, ``f_blocks``, ``f_bfree``, ``f_bavail``,
+        ``f_files``, ``f_ffree``, ``f_fsid`` (sequence of 2 ints),
+        ``f_namelen``, ``f_frsize``, ``f_flags`` -- all non-negative ints except
+        ``f_fsid``. Note that ``fstatfs`` is always matched against ``"/data"``
+        in core (it does not resolve the fd path), so only a ``"/data"``
+        override affects it.
+
     ``policy=Policy.load(path)``
         JSON rule responses. Rules take precedence over the Python handler;
         unmatched calls fall back to it. The four ``call_*`` methods plus

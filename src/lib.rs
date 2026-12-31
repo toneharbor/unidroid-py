@@ -65,8 +65,8 @@ use std::sync::{Arc, Mutex};
 use unidroid_core::{
     Allocation, Change, Checkpoint, Crash, Diff, Emulator, Event, Field, Handle, HeapObject,
     ImportCall, JniCall, JniHandler, JniValue, LibraryInfo, Mapping, Module, ModuleInfo, Policy,
-    PrimitiveType, Probe, Referrer, ReflectedMemberKind, Resume, Snapshot as CoreSnapshot, Stop,
-    StopReason, Target, Trace, Tracepoint, Watch, WatchAction,
+    PrimitiveType, Probe, Referrer, ReflectedMemberKind, Resume, Snapshot as CoreSnapshot, StatFs,
+    Stop, StopReason, Target, Trace, Tracepoint, Watch, WatchAction,
 };
 
 macro_rules! wrap_result {
@@ -187,6 +187,56 @@ fn crash_error(py: Python<'_>, info: &CrashInfo) -> PyErr {
 
 fn to_py_err(error: Box<dyn std::error::Error>) -> PyErr {
     CoreError::from_error(error).to_py_err_attach()
+}
+
+fn statfs_from_dict(prefix: &str, fields: &Bound<'_, PyDict>) -> PyResult<StatFs> {
+    let mut value = StatFs::for_path(prefix);
+    for (key, item) in fields.iter() {
+        let key = key.extract::<String>().map_err(|_| {
+            PyRuntimeError::new_err(format!("statfs['{prefix}'] field names must be str"))
+        })?;
+        let number = |item: &Bound<'_, PyAny>| -> PyResult<u64> {
+            item.extract::<u64>().map_err(|_| {
+                PyRuntimeError::new_err(format!(
+                    "statfs['{prefix}']['{key}'] must be a non-negative int that fits in u64"
+                ))
+            })
+        };
+        match key.as_str() {
+            "f_type" => value.f_type = number(&item)?,
+            "f_bsize" => value.f_bsize = number(&item)?,
+            "f_blocks" => value.f_blocks = number(&item)?,
+            "f_bfree" => value.f_bfree = number(&item)?,
+            "f_bavail" => value.f_bavail = number(&item)?,
+            "f_files" => value.f_files = number(&item)?,
+            "f_ffree" => value.f_ffree = number(&item)?,
+            "f_fsid" => {
+                let words = item.extract::<Vec<u32>>().map_err(|_| {
+                    PyRuntimeError::new_err(format!(
+                        "statfs['{prefix}']['f_fsid'] must be a sequence of exactly 2 u32 ints"
+                    ))
+                })?;
+                if words.len() != 2 {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "statfs['{prefix}']['f_fsid'] must hold exactly 2 ints, got {}",
+                        words.len()
+                    )));
+                }
+                value.f_fsid = [words[0], words[1]];
+            }
+            "f_namelen" => value.f_namelen = number(&item)?,
+            "f_frsize" => value.f_frsize = number(&item)?,
+            "f_flags" => value.f_flags = number(&item)?,
+            _ => {
+                return Err(PyRuntimeError::new_err(format!(
+                    "statfs['{prefix}'] has unknown field '{key}'; valid fields: f_type, f_bsize, \
+                     f_blocks, f_bfree, f_bavail, f_files, f_ffree, f_fsid, f_namelen, f_frsize, \
+                     f_flags"
+                )));
+            }
+        }
+    }
+    Ok(value)
 }
 
 fn to_panic_err(panic: Box<dyn std::any::Any + Send>) -> PyErr {
@@ -446,9 +496,19 @@ impl PyEmulator {
     ///         非零值会安装逐基本块的 hook，有额外开销。
     ///     cancel_token (CancelToken | None): 跨线程取消句柄，见 `CancelToken`。
     ///         置位后是粘性的，需要 `token.reset()` 才能继续使用。
+    ///     statfs (dict[str, dict[str, int | sequence[int]]] | None): 按路径前缀
+    ///         覆盖 guest `statfs` 的返回值，例如
+    ///         `{"/sdcard": {"f_blocks": 120000000, "f_bfree": 40000000}}`。
+    ///         最长前缀匹配，未命中的路径沿用内置 profile；dict 里缺省的字段
+    ///         也沿用该前缀的内置默认值。可用字段：`f_type`、`f_bsize`、
+    ///         `f_blocks`、`f_bfree`、`f_bavail`、`f_files`、`f_ffree`、
+    ///         `f_fsid`（长度为 2 的整数序列）、`f_namelen`、`f_frsize`、`f_flags`；
+    ///         除 `f_fsid` 外均为非负 int，超出 u64 或未知字段会抛 `RuntimeError`。
+    ///         注意：`fstatfs` 在 core 里固定按 `"/data"` 匹配（它不解析 fd 路径），
+    ///         因此只有 `"/data"` 前缀的覆盖对 `fstatfs` 生效。
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (rootfs=None, apk=None, process_name=None, sdk_version=None, threads=true, translation_cache_size=None, fixed_clock=None, random_seed=None, instruction_budget=None, cancel_token=None, system_properties=None, on_event=None, policy=None))]
+    #[pyo3(signature = (rootfs=None, apk=None, process_name=None, sdk_version=None, threads=true, translation_cache_size=None, fixed_clock=None, random_seed=None, instruction_budget=None, cancel_token=None, system_properties=None, on_event=None, policy=None, statfs=None))]
     fn new(
         rootfs: Option<&str>,
         apk: Option<&str>,
@@ -463,6 +523,7 @@ impl PyEmulator {
         system_properties: Option<&Bound<'_, PyDict>>,
         on_event: Option<Py<PyAny>>,
         policy: Option<PyRef<'_, PyPolicy>>,
+        statfs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         catch_unwind(AssertUnwindSafe(|| {
             let mut builder = Emulator::builder();
@@ -488,6 +549,17 @@ impl PyEmulator {
                         PyRuntimeError::new_err(format!("system_properties['{key}'] must be str"))
                     })?;
                     builder = builder.system_property(key, value);
+                }
+            }
+            if let Some(statfs) = statfs {
+                for (prefix, fields) in statfs.iter() {
+                    let prefix = prefix.extract::<String>().map_err(|_| {
+                        PyRuntimeError::new_err("statfs keys must be str path prefixes")
+                    })?;
+                    let fields = fields.cast::<PyDict>().map_err(|_| {
+                        PyRuntimeError::new_err(format!("statfs['{prefix}'] must be a dict"))
+                    })?;
+                    builder = builder.statfs(prefix.as_str(), statfs_from_dict(&prefix, fields)?);
                 }
             }
             let errors = Arc::new(Mutex::new(Vec::new()));
